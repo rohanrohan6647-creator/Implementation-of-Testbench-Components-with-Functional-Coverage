@@ -1,0 +1,244 @@
+class transaction;
+    rand bit en;
+    rand bit up_down;
+    bit [3:0] count;
+    function void display(string name);
+        $display("- %s", name);
+        $display("- en = %0d, up_down = %0d", en, up_down);
+        $display("- count = %0d (%04b)", count, count);
+    endfunction
+endclass
+interface intf(input logic clk, reset);
+    logic valid;
+    logic en;
+    logic up_down;
+    logic [3:0] count;
+endinterface
+
+
+class generator;
+    transaction trans;
+    int repeat_count;
+    mailbox gen2driv;
+    event ended;
+    function new(mailbox gen2driv);
+        this.gen2driv = gen2driv;
+    endfunction
+    task main();
+        repeat (repeat_count) begin
+            trans = new();
+            if (!trans.randomize())
+                $fatal(1, "Transaction randomization failed");
+            trans.display("[ Generator ]");
+            gen2driv.put(trans);
+        end
+       -> ended;
+    endtask
+endclass
+
+
+class driver;
+    int no_transactions;
+    virtual intf vif;
+    mailbox gen2driv;
+   function new(virtual intf vif, mailbox gen2driv);
+        this.vif = vif;
+        this.gen2driv = gen2driv;
+    endfunction
+    task reset();
+        wait(vif.reset == 1'b1);
+        $display("[ DRIVER ] ----- Reset Started -----");
+        vif.valid   <= 1'b0;
+        vif.en      <= 1'b0;
+        vif.up_down <= 1'b0;
+        wait(vif.reset == 1'b0);
+        $display("[ DRIVER ] ----- Reset Ended -----");
+    endtask
+    task main();
+        forever begin
+            transaction trans;
+            gen2driv.get(trans);
+            @(negedge vif.clk);
+            vif.valid   <= 1'b1;
+            vif.en      <= trans.en;
+            vif.up_down <= trans.up_down;
+            @(posedge vif.clk);
+            no_transactions++;
+            @(negedge vif.clk);
+            vif.valid <= 1'b0;
+        end
+    endtask
+endclass
+
+
+class monitor;
+    virtual intf vif;
+    mailbox mon2scb;
+    covergroup counter_cg with function sample(
+        bit en,
+        bit up_down,
+        bit [3:0] count
+    );
+        option.per_instance = 1;
+        cp_enable: coverpoint en {
+            bins disabled = {0};
+            bins enabled  = {1};
+        }
+        cp_direction: coverpoint up_down {
+            bins count_down = {0};
+            bins count_up   = {1};
+        }
+        cp_control_cross: cross cp_enable, cp_direction;
+        cp_count: coverpoint count {
+            bins zero      = {0};
+            bins maximum   = {15};
+            bins middle    = {[1:14]};
+            bins wrap_up   = (15 => 0);
+            bins wrap_down = (0 => 15);
+        }
+    endgroup
+    function new(virtual intf vif, mailbox mon2scb);
+        this.vif = vif;
+        this.mon2scb = mon2scb;
+        counter_cg = new();
+    endfunction
+    task main();
+        forever begin
+            transaction trans;
+            @(posedge vif.clk);
+            if (vif.valid) begin
+                trans = new();
+                trans.en      = vif.en;
+                trans.up_down = vif.up_down;
+                #1;
+                trans.count = vif.count;
+                counter_cg.sample(
+                    trans.en,
+                    trans.up_down,
+                    trans.count
+                );
+                mon2scb.put(trans);
+                trans.display("[ Monitor ]");
+            end
+        end
+    endtask
+endclass
+
+
+class scoreboard;
+    mailbox mon2scb;
+    int no_transactions;
+    bit [3:0] expected_count;
+    function new(mailbox mon2scb);
+        this.mon2scb = mon2scb;
+        expected_count = 4'd0;
+    endfunction
+    task main();
+        transaction trans;
+        forever begin
+            mon2scb.get(trans);
+            if (trans.en) begin
+                if (trans.up_down)
+                    expected_count = expected_count + 1'b1;
+                else
+                    expected_count = expected_count - 1'b1;
+            end
+            if (trans.count === expected_count) begin
+                $display(
+                    "[ SCOREBOARD ] PASS: Expected = %0d, Actual = %0d",
+                   expected_count, trans.count
+                );
+            end
+                    no_transactions++;
+            trans.display("[ Scoreboard ]");
+        end
+    endtask
+endclass
+
+
+class environment;
+    generator gen;
+    driver driv;
+    monitor mon;
+    scoreboard scb;
+    mailbox gen2driv;
+    mailbox mon2scb;
+    virtual intf vif;
+    function new(virtual intf vif);
+        this.vif = vif;
+        gen2driv = new();
+        mon2scb  = new();
+        gen  = new(gen2driv);
+        driv = new(vif, gen2driv);
+        mon  = new(vif, mon2scb);
+        scb  = new(mon2scb);
+    endfunction
+
+    task pre_test();
+        driv.reset();
+    endtask
+
+    task test();
+        fork
+            gen.main();
+            driv.main();
+            mon.main();
+            scb.main();
+        join_any
+    endtask
+
+    task post_test();
+        wait(gen.ended.triggered);
+        wait(gen.repeat_count == driv.no_transactions);
+        wait(gen.repeat_count == scb.no_transactions);
+       $display("Covergroup Coverage = %0.2f%%",
+                 mon.counter_cg.get_coverage());
+        $display("Instance Coverage   = %0.2f%%",
+                 mon.counter_cg.get_inst_coverage());
+        $display("Transactions Driven = %0d",
+                 driv.no_transactions);
+        $display("Transactions Checked = %0d",
+                 scb.no_transactions);
+    endtask
+
+    task run();
+        pre_test();
+        test();
+        post_test();
+        $finish;
+    endtask
+endclass
+
+program test(intf i_intf);
+   environment env;
+    initial begin
+        env = new(i_intf);
+        env.gen.repeat_count = 100;
+        env.run();
+    end
+endprogram
+
+
+module tbench_top;
+    bit clk;
+    bit reset;
+    always #5 clk = ~clk;
+    initial begin
+        reset = 1'b1;
+        #12 reset = 1'b0;
+    end
+   intf i_intf(clk, reset);
+  test t1(i_intf);
+    up_down_counter DUT (
+        .clk     (i_intf.clk),
+        .reset   (i_intf.reset),
+        .valid   (i_intf.valid),
+        .en      (i_intf.en),
+        .up_down (i_intf.up_down),
+        .count   (i_intf.count)
+    )
+ initial begin
+        $dumpfile("dump.vcd");
+        $dumpvars(0, tbench_top);
+    end
+endmodule
